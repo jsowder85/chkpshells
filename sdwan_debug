@@ -1,0 +1,927 @@
+#!/bin/bash
+#==============================================================================
+# sdwan_vpn_debug.sh - Guided VPN / SD-WAN debug collector for Check Point GWs
+#
+# Automates the procedure in sk180488 (How to collect a debug for VPN issues)
+# plus the SD-WAN Administration Guide troubleshooting / kernel debug chapters.
+#
+# Runs ON the Security Gateway / each Cluster Member, in Expert mode.
+# One shell window is enough: fw monitor, tcpdump and the kernel debug are
+# started as background jobs and stopped in the order the SK prescribes.
+#
+# Output: /var/log/VPN_Debug_<hostname>_<timestamp>.tgz  (Gaia)  or  /storage/... (Spark)
+#
+# Platforms: Gaia (R81.10+) and Spark / Gaia Embedded (R81.10.05+, R82). Auto-detected; override with --platform gaia|spark.
+#   On Spark, tools that do not exist there are skipped (listed in platform_skipped.txt) and busybox substitutes are used.
+#
+# Usage:   ./sdwan_vpn_debug.sh [--dry-run] [--keep] [--outdir DIR]
+#   --advanced  Also ask about round selection and optional extra debug flags.
+#   --dry-run   Print every command that would run; change nothing.
+#   --platform  gaia | spark  (default: auto-detect)
+#   --nat-map PRIVATE=PUBLIC   Tell the tool that a local WAN address is NATed to a public one (repeatable). Cloud gateways (Azure/AWS/GCP)
+#               are detected automatically from the instance metadata service; use this for any other NAT.
+#   Run the SAME script on BOTH gateways of a tunnel and load both bundles into the analyzer for a two-sided correlation.
+#   --spark-sfwd-debug  Spark only: also run the sk62482 SFWD VPN debug (STOPS and RESTARTS SFWD).
+#   --keep      Keep the working directory after the .tgz is built.
+#   --outdir    Output directory (default /var/log).
+#   --max-mb N  Stop a capture round when the collected data exceeds N MB (default: automatic, 1/3 of free disk).
+#
+# SETTINGS TO VERIFY against the live sk180488 (collapsed sections that were
+# not available when this was written) are marked "VERIFY" below.
+#==============================================================================
+set -u
+set -m                      # job control: background jobs get their own process group
+                            # (needed so Ctrl+C / SIGINT can be delivered to them)
+VERSION="0.13.0"
+
+[ "${BASH_VERSINFO[0]:-0}" -ge 4 ] || { echo "This tool needs bash 4 or newer (found ${BASH_VERSION:-none}). Run it from Expert mode (type: expert)."; exit 1; }
+#----------------------------- tunables ---------------------------------------
+OUT_BASE="/var/log"
+MAX_SECS=900                # auto-stop a capture round after this many seconds
+MAX_MB=0                    # auto-stop limit in MB for the working dir. 0 = automatic (1/3 of free space, max 20000). Override: --max-mb N
+MAX_MB_SET=0
+MIN_FREE_MB=3000            # warn if the output filesystem has less than this free
+KDEBUG_BUF=32000            # per-instance kernel debug buffer (R80.20+), per SK
+DRY=0
+KEEP=0
+ADVANCED=0
+NAT_MAP_USER=""; NAT_MAP=""   # "priv=pub priv=pub"
+PLATFORM=""                 # gaia | spark  (auto-detected; override with --platform)
+SPARK_FULL_VPN=0            # Spark only: also run the sk62482 SFWD VPN debug (stops and restarts SFWD)
+
+# ---- platform: Gaia (R81.10+ appliance / open server) or Spark (Gaia Embedded: 1500/1600/1800/1900/2000 series) ----
+detect_platform() {
+  if [ -n "$PLATFORM" ]; then return; fi
+  if ls -d /opt/CPsuite-R* >/dev/null 2>&1; then PLATFORM=gaia
+  elif [ -d /pfrm2.0 ] || { [ -d /storage ] && [ -d /opt/fw1 ]; } || [ "${FWDIR:-}" = /opt/fw1 ]; then PLATFORM=spark
+  elif [ -f /etc/cp-release ] || command -v clish >/dev/null 2>&1; then PLATFORM=gaia
+  else PLATFORM=gaia; fi
+}
+
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1 ;;
+    --advanced) ADVANCED=1 ;;
+    --keep)    KEEP=1 ;;
+    --spark-sfwd-debug) SPARK_FULL_VPN=1 ;;   # Spark only: also run the sk62482 SFWD VPN debug (restarts SFWD)
+    --nat-map) shift; case "${1:-}" in *=*) NAT_MAP_USER="$NAT_MAP_USER ${1}" ;; *) echo "--nat-map needs PRIVATE=PUBLIC"; exit 2 ;; esac ;;
+    --platform) shift; PLATFORM="${1:?--platform needs gaia or spark}"; case "$PLATFORM" in gaia|spark) ;; *) echo "--platform must be gaia or spark"; exit 2;; esac ;;
+    --outdir)  shift; OUT_BASE="${1:?--outdir needs a path}" ;;
+    --max-mb)  shift; MAX_MB="${1:?--max-mb needs a number}"; MAX_MB_SET=1 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    *) echo "Unknown option: $1"; exit 2 ;;
+  esac
+  shift
+done
+detect_platform
+if [ "$PLATFORM" = spark ]; then
+  # Spark: flash is /storage (the root filesystem is small); FWDIR is /opt/fw1; much less RAM and disk than a Gaia appliance
+  [ -z "${FWDIR:-}" ] && { [ -d /opt/fw1 ] && FWDIR=/opt/fw1 || FWDIR=/pfrm2.0/opt/fw1; }
+  [ "$OUT_BASE" = /var/log ] && OUT_BASE=/storage
+  MIN_FREE_MB=300; KDEBUG_BUF=8192; MAX_SECS=600; MAX_MB_FLOOR=100
+else
+  FWDIR="${FWDIR:-/opt/CPsuite-R82/fw1}"   # always set on a real gateway in Expert mode
+  MAX_MB_FLOOR=500
+fi
+
+# VERIFY: files collected at SK step 14 (the list is in a collapsed section of
+# the SK). Globs are expanded at collection time. Edit freely.
+COLLECT_FILES=(
+  "$FWDIR/log/vpnd*.elg*"
+  "$FWDIR/log/iked*.elg*"
+  # IKE negotiation traces: these hold the per-packet IKE decode (the files IKEView reads). R81.20+: iked<N>.ikev1trace / .ikev2trace;
+  # older / legacy-mode: ike.elg, ikev2.xmll (R81.10: legacy_ike.elg, legacy_ikev2.xmll). NOT collected on purpose: ikemonitor.snoop
+  # ("vpn debug mon") - the CLI guide warns it can contain X-Auth passwords.
+  "$FWDIR/log/iked*.ikev1trace*"
+  "$FWDIR/log/iked*.ikev2trace*"
+  "$FWDIR/log/vpnd*.ikev1trace*"
+  "$FWDIR/log/vpnd*.ikev2trace*"
+  "$FWDIR/log/ike.elg*"
+  "$FWDIR/log/ikev2.xml*"
+  "$FWDIR/log/legacy_ike.elg*"
+  "$FWDIR/log/legacy_ikev2.xml*"
+  "$FWDIR/log/cccd*.elg*"
+  "$FWDIR/log/fwd.elg*"
+  "$FWDIR/log/fwk.elg"
+  "$FWDIR/log/sdwan_steering.elg*"
+  "$FWDIR/log/cpsdwan.elg*"
+  "$FWDIR/state/local/SDWAN"
+  "$FWDIR/conf/sdwan/sdwan_steering_params.json"
+  "/var/log/nano_agent/cp-nano-sdwan.dbg"
+  "/var/log/nano_agent/cp-nano-orchestration.dbg"
+  # Spark (sk62482): SFWD VPN debug output and the legacy / Spark IKE logs
+  "/tmp/log/ike.elg*" "/tmp/log/ikev2.xmll*" "$FWDIR/log/ike?.elg*" "$FWDIR/log/iked?.elg*" "$FWDIR/log/ikev2.xmll*"
+)
+#----------------------------- helpers ----------------------------------------
+TS="$(date +%Y%m%d_%H%M%S)"
+HOST="$(hostname)"
+WORKNAME="VPN_Debug_${HOST}_${TS}"
+WORKDIR="$OUT_BASE/$WORKNAME"
+TGZ="$OUT_BASE/$WORKNAME.tgz"
+declare -A PIDS=()
+SEL_PEERS=(); LOCAL_IPS=(); LOCAL_DEVS=(); PEER1=""; PEER2=""; PEER_LABEL=""
+PHASE="init"; STOP_REQ=0; FINISHED=0; ABORT_REST=0
+ROUNDS_DONE=()
+
+log()  { printf '%s  %s\n' "$(date '+%F %T')" "$*" >> "${WORKDIR}/run.log" 2>/dev/null; }
+say()  { printf '%s\n' "$*"; }
+warn() { printf '\n*** %s\n' "$*"; }
+die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+
+# Run a command (or just print it in dry-run mode). Output goes to a file if $OUT given.
+run() {
+  log "RUN  $*"
+  if [ "$DRY" = 1 ]; then echo "    [dry-run] $*"; return 0; fi
+  "$@" >>"$WORKDIR/run.log" 2>&1
+}
+# Same, but for strings that need a shell (pipes / globbing).
+runsh() {
+  log "RUN  $1"
+  if [ "$DRY" = 1 ]; then echo "    [dry-run] $1"; return 0; fi
+  bash -c "$1" >>"$WORKDIR/run.log" 2>&1
+}
+
+ask() {      # ask VAR "prompt" "default"
+  local __v="$1" __p="$2" __d="${3-}" __a=""
+  if [ -n "$__d" ]; then read -r -p "$__p [$__d]: " __a || { echo; __a=""; }; __a="${__a:-$__d}"
+  else read -r -p "$__p: " __a || die "Input closed (EOF) while waiting for: $__p"; fi
+  printf -v "$__v" '%s' "$__a"
+}
+confirm() {  # confirm "prompt" y|n   -> returns 0 for yes
+  local a d="${2:-n}" hint="y/N"; [ "$d" = y ] && hint="Y/n"
+  read -r -p "$1 [$hint]: " a || a=""
+  a="${a:-$d}"; [[ "$a" =~ ^[Yy] ]]
+}
+valid_ip() {
+  local ip="$1" o IFS=.
+  [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  for o in $ip; do [ "$o" -le 255 ] || return 1; done
+}
+ask_ip() {   # ask_ip VAR "prompt" required(y|n)
+  local __v="$1" __p="$2" req="${3:-n}" a
+  while true; do
+    ask a "$__p" ""
+    if [ -z "$a" ] && [ "$req" = n ]; then printf -v "$__v" ''; return; fi
+    if valid_ip "$a"; then printf -v "$__v" '%s' "$a"; return; fi
+    say "  Not a valid IPv4 address."
+  done
+}
+ask_num() {  # ask_num VAR "prompt" default max
+  local __v="$1" a
+  while true; do
+    ask a "$2" "$3"
+    if [[ "$a" =~ ^[0-9]+$ ]] && [ "$a" -le "$4" ]; then printf -v "$__v" '%s' "$a"; return; fi
+    say "  Enter a number 0-$4."
+  done
+}
+
+# "R82.10" -> 8210, "R81.20" -> 8120, "R82" -> 8200
+ver_num() { local v="${1#R}" maj min; maj="${v%%.*}"; min=0; [[ "$v" == *.* ]] && { min="${v#*.}"; min="${min%%.*}"; min="${min%%[!0-9]*}"; min="${min:-0}"; }; echo $((10#$maj*100 + 10#$min)); }
+
+# have CMD : is the program available on this platform?  TMO SECS CMD... : run with a time limit on GNU (Gaia) or busybox (Spark) timeout, or without one.
+have() { command -v "${1%% *}" >/dev/null 2>&1; }
+if timeout 1 true >/dev/null 2>&1; then TMO() { local n="$1"; shift; timeout "$n" "$@"; }
+elif timeout -t 1 true >/dev/null 2>&1; then TMO() { local n="$1"; shift; timeout -t "$n" "$@"; }
+else TMO() { shift; "$@"; }; fi
+export -f TMO 2>/dev/null
+# line-buffered filter: GNU grep has --line-buffered, busybox grep does not
+lbgrep() { if echo x | grep --line-buffered x >/dev/null 2>&1; then grep --line-buffered "$@"; else grep "$@"; fi; }
+export -f lbgrep 2>/dev/null
+
+#------------------------ background job management ----------------------------
+start_bg() { # start_bg NAME OUTFILE "command string"
+  local name="$1" out="$2" cmd="$3" arg="${4-}"
+  log "START $name: $cmd > $out"
+  if [ "$DRY" = 1 ]; then echo "    [dry-run] (background) $cmd > $out"; return; fi
+  bash -c "$cmd" _ "$arg" >"$out" 2>"$out.err" &
+  PIDS[$name]=$!
+  sleep 1
+  if ! kill -0 "${PIDS[$name]}" 2>/dev/null; then
+    warn "'$name' exited immediately. See $out.err"; cat "$out.err" 2>/dev/null | head -5
+  fi
+}
+stop_bg() {  # stop_bg NAME   (Ctrl+C equivalent, then escalate)
+  local name="$1" pid="${PIDS[$1]:-}" i
+  [ -z "$pid" ] && return 0
+  log "STOP $name (pgid $pid)"
+  kill -INT -- "-$pid" 2>/dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 -- "-$pid" 2>/dev/null || break; sleep 1; done
+  kill -0 -- "-$pid" 2>/dev/null && { kill -TERM -- "-$pid" 2>/dev/null; sleep 2; }
+  kill -0 -- "-$pid" 2>/dev/null && kill -KILL -- "-$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  unset "PIDS[$name]"
+}
+stop_all_bg() { local n; for n in "${!PIDS[@]}"; do stop_bg "$n"; done; }
+
+#------------------------ debug reset (always safe to call) --------------------
+reset_all_debug() {
+  log "RESET all debug"
+  [ "$DRY" = 1 ] && { echo "    [dry-run] reset: fw ctl debug 0; fwaccel dbg resetall; simple_debug_filter_off; vpn debug off"; return; }
+  fw ctl debug 0                          >>"$WORKDIR/run.log" 2>&1
+  fwaccel dbg resetall                    >>"$WORKDIR/run.log" 2>&1
+  fw ctl set int simple_debug_filter_off 1 >>"$WORKDIR/run.log" 2>&1
+  vpn debug ikeoff                        >>"$WORKDIR/run.log" 2>&1
+  vpn debug timeoff                       >>"$WORKDIR/run.log" 2>&1
+  vpn debug off                           >>"$WORKDIR/run.log" 2>&1
+  spark_sfwd_off                          >>"$WORKDIR/run.log" 2>&1   # Spark: stop the SFWD debug and restart SFWD (no-op on Gaia)
+  [ "${SDWAN_DBG:-0}" = 1 ] && fw debug sdwan_steering on TDERROR_SDWAN_SDWAN=1 >>"$WORKDIR/run.log" 2>&1
+  return 0
+}
+
+on_signal() {
+  if [ "$PHASE" = "wait" ]; then STOP_REQ=1; return; fi
+  warn "Interrupted - stopping captures and resetting all debug flags..."
+  stop_all_bg; reset_all_debug
+  build_archive
+  exit 130
+}
+on_exit() {
+  [ "$FINISHED" = 1 ] && return
+  stop_all_bg; reset_all_debug
+}
+trap on_signal INT TERM
+trap on_exit EXIT
+
+#------------------------ pre-flight --------------------------------------------
+preflight() {
+  say "== sdwan_vpn_debug.sh v$VERSION =="
+  say "Platform         : $PLATFORM   (FWDIR=$FWDIR, output in $OUT_BASE)"
+  [ "$DRY" = 1 ] && say "   (DRY RUN - no commands will be executed)"
+  if [ "$DRY" = 0 ]; then
+    [ "$(id -u)" = 0 ]        || die "Run as root in Expert mode (not Gaia Clish)."
+    command -v fw >/dev/null  || die "'fw' not found. Run in Expert mode on a Check Point gateway."
+    [ -d "$FWDIR/log" ]       || die "\$FWDIR/log not found. Run in Expert mode on a gateway."
+    command -v tcpdump >/dev/null || die "tcpdump not found."
+  else
+    :
+  fi
+  [ "$MAX_MB" = 0 ] && MAX_MB=4096
+  mkdir -p "$WORKDIR" || die "Cannot create $WORKDIR"
+  log "start v$VERSION host=$HOST"
+
+  FWVER="$(fw ver 2>/dev/null | grep -oE 'R[0-9]+(\.[0-9]+)?' | head -1)"
+  [ -z "$FWVER" ] && { [ "$DRY" = 1 ] && FWVER="R82" || FWVER="unknown"; }
+  say "Detected version : $FWVER"
+  if [ "$FWVER" = unknown ]; then
+    ask FWVER "Could not detect version. Enter it (e.g. R82, R81.20)" "R82"
+  fi
+  VNUM="$(ver_num "$FWVER")"
+  if [ "$DRY" = 0 ] && ! fw monitor -h 2>&1 | grep -q -- '-F'; then FM_USE_E=1; echo "fw monitor has no -F option here: using one INSPECT expression (-e) instead" >> "$WORKDIR/platform_skipped.txt"; fi
+  if [ "$PLATFORM" = spark ]; then
+    say "Spark: only the commands documented for Gaia Embedded are used. Tools that do not exist there are skipped and listed in platform_skipped.txt."
+    [ "$VNUM" -ge 8110 ] || true
+  fi
+  [ "$VNUM" -ge 8110 ] || die "Only R81.10 and above are covered by this tool (see SK for older)."
+
+  if [ "$DRY" = 0 ]; then
+    local free; free=$(df -Pk "$OUT_BASE" 2>/dev/null | awk 'NR==2{print int($4/1024)}'); free="${free:-0}"
+    say "Free space in $OUT_BASE: ${free} MB"
+    if [ "$MAX_MB_SET" = 0 ]; then MAX_MB=$(( free / 3 )); [ "$MAX_MB" -gt 20000 ] && MAX_MB=20000; [ "$MAX_MB" -lt "$MAX_MB_FLOOR" ] && MAX_MB=$MAX_MB_FLOOR; fi
+    say "Auto-stop limit for collected data: ${MAX_MB} MB (the analyzer streams the file, so size is not a problem there)"
+    [ "${free:-0}" -ge "$MIN_FREE_MB" ] || {
+      warn "Less than ${MIN_FREE_MB} MB free. Kernel debug files grow quickly."
+      confirm "Continue anyway?" n || exit 1; }
+    if have cpprod_util && [ "$(cpprod_util FwIsVSX 2>/dev/null)" = "1" ]; then
+      warn "VSX detected. Run 'vsenv <VSID>' in this shell BEFORE starting this script"
+      say  "   (find the ID with: vsx stat -v). Current context affects every command below."
+      confirm "Are you already in the correct Virtual System context?" n || exit 1
+    fi
+    if have cphaprob && cphaprob stat 2>/dev/null | grep -qE 'Cluster Mode:|Unique +Address' \
+       && ! cphaprob stat 2>/dev/null | grep -qi 'HA module not started'; then
+      say "Cluster detected: run this tool on EVERY member, in the same way, at the same time."
+    fi
+  fi
+}
+
+#------------------------ peer / interface discovery -----------------------
+declare -A PIPS=() PDESC=()     # PIPS[label]="ip ip"   PDESC["label|ip"]=where it was found
+PLABELS=(); LOCAL_SEEN=" "
+
+add_peer_ip() {   # add_peer_ip LABEL IP DESCRIPTION
+  local l="$1" ip="$2" d="$3"
+  valid_ip "$ip" || return
+  case " ${PIPS[$l]:-} " in *" $ip "*) return ;; esac
+  [ -z "${PIPS[$l]:-}" ] && PLABELS+=("$l")
+  PIPS[$l]="${PIPS[$l]:-} $ip"; PIPS[$l]="${PIPS[$l]# }"
+  PDESC["$l|$ip"]="$d"
+}
+
+discover_peers() {
+  say "Looking for VPN peers on this gateway..."
+  [ "$DRY" = 1 ] && { add_peer_ip "demo-branch" "203.0.113.9" "demo"; add_peer_ip "demo-branch" "198.51.100.4" "demo"; LOCAL_SEEN=" 192.0.2.10 "; return; }
+
+  # Source 1: current/known tunnels.  Output lines:  P<TAB>label<TAB>ip<TAB>desc   or   L<TAB>ip
+  local tl; tl="$(vpn tu tlist 2>/dev/null)"
+  echo "$tl" > "$WORKDIR/peer_discovery_tlist.txt"
+  local line t a b c
+  while IFS=$'\t' read -r t a b c; do
+    case "$t" in
+      P) add_peer_ip "$a" "$b" "$c" ;;
+      L) LOCAL_SEEN="$LOCAL_SEEN$a " ;;
+    esac
+  done < <(echo "$tl" | awk '
+    function ip(s){ if (match(s,/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) return substr(s,RSTART,RLENGTH); return "" }
+    /Peer:?[ \t]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ {
+      p=ip($0); match($0,/Peer:?[ \t]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/); r=substr($0,RSTART+RLENGTH)
+      sub(/\|.*/,"",r); gsub(/^[ \t-]+|[ \t]+$/,"",r)
+      cur=(r==""?p:r); main[cur]=p; next }
+    /(Local IP|From):[ \t]*[0-9]/  { x=ip(substr($0,index($0,":")+1)); if (x!="") print "L\t" x; next }
+    /(Remote IP|To):[ \t]*[0-9]/   { x=ip(substr($0,index($0,":")+1)); if (x!="" && cur!="") { print "P\t" cur "\t" x "\ttunnel remote IP (vpn tu tlist)"; got[cur]=1 } next }
+    END { for (c in main) if (!(c in got)) print "P\t" c "\t" main[c] "\tpeer main IP - no tunnel addresses seen (vpn tu tlist)" }')
+
+  # Source 2: SD-WAN policy (peer interfaces). Best effort; structure per the Admin Guide.
+  local pol="$FWDIR/state/local/SDWAN/sdwan_steering_policy.json"
+  if [ -f "$pol" ] && command -v jq >/dev/null; then
+    while IFS=$'\t' read -r a b; do
+      for t in ${b//,/ }; do add_peer_ip "$a" "$t" "SD-WAN policy (sdwan_steering_vpn_peers)"; done
+    done < <(jq -r '[.. | .sdwan_steering_vpn_peers? | select(.!=null)] | first // empty
+        | (if type=="array" then .[] else (to_entries[] | .value) end)
+        | [(.name // .gateway_name // .peer_name // .gateway_id // "sdwan-peer"),
+           ([.. | strings | select(test("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$"))] | unique | join(","))] | @tsv' "$pol" 2>/dev/null)
+  fi
+}
+
+save_peer_inventory() {   # tab-separated: label  ip  how-found   (+ local tunnel source IPs) -> used by the analyzer's tunnel map
+  local f="$WORKDIR/peers_discovered.txt" l ip
+  : > "$f"
+  for l in "${PLABELS[@]:-}"; do [ -z "$l" ] && continue; for ip in ${PIPS[$l]}; do printf 'peer\t%s\t%s\t%s\n' "$l" "$ip" "${PDESC["$l|$ip"]}" >> "$f"; done; done
+  for ip in $(printf "%s\n" $LOCAL_SEEN | sort -u); do printf 'local\t-\t%s\ttunnel source\n' "$ip" >> "$f"; done
+}
+
+# Numbered menu helper: pick_from "title" item1 item2 ... -> sets PICK (space-separated indexes, 1-based)
+pick_from() {
+  local title="$1" dflt="$2"; shift 2
+  local i=1 it a
+  [ -n "$title" ] && say "$title"
+  for it in "$@"; do printf '  %2d) %s\n' "$i" "$it"; i=$((i+1)); done
+  while true; do
+    ask a "Choose (comma-separated numbers)" "$dflt"
+    a="${a//,/ }"; PICK=""
+    local ok=1 n
+    for n in $a; do [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le $# ] || ok=0; PICK="$PICK $n"; done
+    [ "$ok" = 1 ] && [ -n "$a" ] && return
+    say "  Invalid choice."
+  done
+}
+
+select_peer_ips() {
+  SEL_PEERS=(); PEER_LABEL=""
+  discover_peers
+  save_peer_inventory
+  local items=() l
+  for l in "${PLABELS[@]}"; do items+=("$l   [${PIPS[$l]}]"); done
+  items+=("Type an IP address manually" "ALL peers - no peer filter (heavy; only if you don't know which peer)")
+  local nl=${#PLABELS[@]}
+  [ "$nl" = 0 ] && say "No peers discovered automatically (tunnel may be down). You can still type one."
+  local dflt=1; [ "$nl" = 0 ] && dflt=1
+  pick_from "" "$dflt" "${items[@]}"
+  local n=${PICK# }; n=${n%% *}
+  if [ "$n" -le "$nl" ]; then
+    l="${PLABELS[$((n-1))]}"; PEER_LABEL="$l"
+    local ips=(${PIPS[$l]}) iplist=() ip
+    if [ "${#ips[@]}" -gt 1 ]; then
+      for ip in "${ips[@]}"; do iplist+=("$ip   (${PDESC["$l|$ip"]})"); done
+      iplist+=("All of the above")
+      pick_from "Which IP address(es) of '$l' are relevant?" "$(( ${#ips[@]} + 1 ))" "${iplist[@]}"
+      for n in $PICK; do
+        if [ "$n" -gt "${#ips[@]}" ]; then SEL_PEERS=("${ips[@]}"); break; fi
+        SEL_PEERS+=("${ips[$((n-1))]}")
+      done
+    else SEL_PEERS=("${ips[0]}"); fi
+  elif [ "$n" -eq $((nl+1)) ]; then
+    local ip; ask_ip ip "Peer IP address" y; SEL_PEERS=("$ip"); PEER_LABEL="$ip"
+  else
+    PEER_LABEL="ALL"
+    warn "No peer filter: kernel debug will be UNFILTERED (very heavy, very large output)."
+    confirm "Continue?" n || exit 1
+  fi
+  PEER1="${SEL_PEERS[0]:-}"; PEER2="${SEL_PEERS[1]:-}"
+  [ "${#SEL_PEERS[@]}" -gt 2 ] && warn "Only two kernel-debug peer filters exist; the first two IPs ($PEER1, $PEER2) are used for kernel debug. fw monitor and tcpdump use all ${#SEL_PEERS[@]}."
+  return 0
+}
+
+# "IP DEV" per line. Gaia: iproute2. Spark / busybox: the same if 'ip' exists, else parse ifconfig.
+list_ipv4() {
+  if have ip && ip -4 -o addr show >/dev/null 2>&1; then ip -4 -o addr show 2>/dev/null | grep -v ' lo ' | awk '{split($4,a,"/"); print a[1], $2}'
+  else ifconfig 2>/dev/null | awk '/^[^ \t]/{dev=$1; sub(/:$/,"",dev)} /inet addr:|inet /{ip=$0; sub(/.*inet (addr:)?/,"",ip); sub(/[ \t].*/,"",ip); if (dev!="lo") print ip, dev}'; fi
+}
+# NAT mapping of local WAN addresses (private -> public). Needed to line up the two sides of a tunnel when one gateway sits behind NAT
+# (Azure/AWS/GCP public IPs, or a firewall in front). Cloud metadata is link-local (169.254.169.254): nothing leaves the VM, nothing is changed.
+detect_nat_map() {
+  NAT_MAP="$NAT_MAP_USER"; [ "$DRY" = 1 ] && return
+  have curl || return
+  local j pairs p
+  j="$(TMO 4 curl -s -m 3 -H 'Metadata:true' 'http://169.254.169.254/metadata/instance/network/interface?api-version=2021-02-01' 2>/dev/null)"        # Azure
+  pairs="$(printf '%s' "$j" | grep -o '"privateIpAddress":"[0-9.]*","publicIpAddress":"[0-9.]*"' | sed 's/"privateIpAddress":"\([0-9.]*\)","publicIpAddress":"\([0-9.]*\)"/\1=\2/')"
+  if [ -z "$pairs" ]; then                                                                                                                          # AWS (IMDSv2, then v1)
+    local tok pub loc; tok="$(TMO 4 curl -s -m 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token 2>/dev/null)"
+    pub="$(TMO 4 curl -s -m 3 ${tok:+-H "X-aws-ec2-metadata-token: $tok"} http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null)"
+    loc="$(TMO 4 curl -s -m 3 ${tok:+-H "X-aws-ec2-metadata-token: $tok"} http://169.254.169.254/latest/meta-data/local-ipv4 2>/dev/null)"
+    case "$pub$loc" in *[!0-9.]*|"") ;; *) [ -n "$pub" ] && [ -n "$loc" ] && pairs="$loc=$pub" ;; esac
+  fi
+  if [ -z "$pairs" ]; then                                                                                                                          # GCP
+    local g l; g="$(TMO 4 curl -s -m 3 -H 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip 2>/dev/null)"
+    l="$(TMO 4 curl -s -m 3 -H 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/network-interfaces/0/ip 2>/dev/null)"
+    case "$g$l" in *[!0-9.]*|"") ;; *) [ -n "$g" ] && [ -n "$l" ] && pairs="$l=$g" ;; esac
+  fi
+  for p in $pairs; do case " $NAT_MAP " in *" $p "*) ;; *) NAT_MAP="$NAT_MAP $p" ;; esac; done
+  NAT_MAP="${NAT_MAP# }"
+}
+select_local_ips() {
+  LOCAL_IPS=(); LOCAL_DEVS=()
+  local rows=() ips=() devs=() ip dev marks="" i=1 defaults="" p it
+  if [ "$DRY" = 1 ]; then rows=("192.0.2.10 eth1"); else
+    while read -r ip dev; do [ -n "$ip" ] && rows+=("$ip $dev"); done < <(list_ipv4)
+  fi
+  # devices that route to the selected peers
+  local routedevs=" "
+  for p in "${SEL_PEERS[@]}"; do routedevs="$routedevs$({ have ip && ip route get "$p" 2>/dev/null; } | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}') "; done
+  local items=() r
+  for r in "${rows[@]}"; do
+    ip="${r% *}"; dev="${r#* }"; ips+=("$ip"); devs+=("$dev")
+    local note=""
+    case "$LOCAL_SEEN" in *" $ip "*) note=" <- used as tunnel source"; defaults="$defaults $i" ;; esac
+    [ -z "$note" ] && case "$routedevs" in *" $dev "*) note=" <- routes to the peer"; defaults="$defaults $i" ;; esac
+    items+=("$ip   ($dev)$note"); i=$((i+1))
+  done
+  [ "${#ips[@]}" = 0 ] && { ask_ip ip "Local WAN IP address" y; LOCAL_IPS=("$ip"); ask dev "Interface name" "eth0"; LOCAL_DEVS=("$dev"); return; }
+  defaults="${defaults# }"; defaults="${defaults:-1}"; defaults="${defaults// /,}"
+  say
+  pick_from "Which LOCAL WAN address(es)? (SD-WAN gateways have several - pick every link you want captured)" "$defaults" "${items[@]}"
+  local n
+  for n in $PICK; do LOCAL_IPS+=("${ips[$((n-1))]}"); LOCAL_DEVS+=("${devs[$((n-1))]}"); done
+  detect_nat_map
+  local l pub
+  for l in "${LOCAL_IPS[@]}"; do
+    case "$l" in 10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) ;; *) continue ;; esac
+    case " $NAT_MAP " in *" $l="*) continue ;; esac
+    pub=""; ask pub "  $l is a private address. If it is NATed to a public IP (the address the OTHER gateway sees), enter it - or press Enter to skip" ""
+    case "$pub" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) NAT_MAP="${NAT_MAP:+$NAT_MAP }$l=$pub" ;; esac
+  done
+  [ -n "$NAT_MAP" ] && say "  NAT mapping recorded: $NAT_MAP"
+}
+
+#------------------------ questions ---------------------------------------------
+gather_input() {
+  SCEN=3     # Unknown root cause: always collect the superset (VPN + SD-WAN rule matching + drops + routing)
+  say; say "The tool collects EVERYTHING relevant (VPN, SD-WAN, drops, routing, captures) - you don't need to know the cause."
+  say; say "---- Step 1/3: VPN peer ----"
+  select_peer_ips
+  say; say "---- Step 2/3: Local WAN address(es) ----"
+  select_local_ips
+
+  say; say "---- Step 3/3: Optional extras ----"
+  ask DESC "What is the problem, in a few words? (optional, press Enter to skip)" ""
+  FLOW=""; FLOW_SRC=""; FLOW_DST=""; FLOW_DP=0; FLOW_PR=0
+  say "  The capture above already covers the VPN tunnel traffic between the gateways."
+  say "  Only if one specific user flow inside the tunnel is failing (e.g. a PC at this site"
+  say "  pinging a server at the other site), you can add it to the fw monitor capture."
+  if confirm "Also capture one specific user flow inside the tunnel?" n; then
+    ask_ip FLOW_SRC "  Source IP of the user traffic (e.g. the PC)" y; ask_ip FLOW_DST "  Destination IP of the user traffic (e.g. the server)" y
+    ask_num FLOW_DP "  Destination port (0 = any)" 0 65535
+    ask_num FLOW_PR "  IP protocol (0 = any, 1 ICMP, 6 TCP, 17 UDP)" 0 255
+  fi
+
+  # --- derived settings (no more questions in the default mode) ---
+  ROUND_ZDROP=1; ROUND_ZPROB=0; ROUND_FULL=1
+  EXTRA_APPI=0; EXTRA_UP=0; EXTRA_API=0; EXTRA_PKT=0; SDWAN_DBG=1; REFETCH=0; FM_PALL=0
+  # sdwan_steering debug only if that process exists (Spark SD-WAN builds differ; do not call a debug target that is not there)
+  [ "$DRY" = 0 ] && have cpwd_admin && ! cpwd_admin list 2>/dev/null | grep -qi sdwan_steering && SDWAN_DBG=0
+  if [ "$ADVANCED" = 1 ]; then
+    say; say "---- Advanced options ----"
+    confirm "Round A: 'fw ctl zdebug -m fw + drop' (light)?" y || ROUND_ZDROP=0
+    confirm "Round B: 'fw ctl zdebug -m SDWANRB all | grep PROB' (rule matching, light)?" n && ROUND_ZPROB=1
+    confirm "Round C: FULL kernel debug + VPN debug (heavy)?" y || ROUND_FULL=0
+    confirm "fw monitor '-p all' (every inspection point; heavy)?" n && FM_PALL=1
+    confirm "Kernel module APPI?" n && EXTRA_APPI=1
+    confirm "Kernel module UP?" n && EXTRA_UP=1
+    confirm "Re-run 'cpsdwan fetch_local' under SD-WAN steering debug?" n && REFETCH=1
+  fi
+  [ $((ROUND_ZDROP+ROUND_ZPROB+ROUND_FULL)) -gt 0 ] || die "No rounds selected."
+  if [ "$PLATFORM" = spark ] && [ "$ROUND_FULL" = 1 ]; then
+    say
+    say "Spark: the standard VPN debug (vpn debug trunc ALL=5 + IKE trace) needs no restart and is always used."
+    say "The additional full SFWD VPN debug of sk62482 (TDERROR_ALL_VPN / TDERROR_ALL_SFWD = 5) must STOP and RESTART the SFWD process:"
+    say "   VPN / SD-WAN traffic handled by it is interrupted for a moment. Only do this in a maintenance window or when TAC asked for it."
+    [ "$SPARK_FULL_VPN" = 1 ] || { confirm "Also run the full SFWD VPN debug (restarts SFWD)?" n && SPARK_FULL_VPN=1; }
+  fi
+  SECS="$MAX_SECS"
+
+  # fw monitor filters ("src,sport,dst,dport,proto"; 0 = any). The peer address only ever talks to our WAN addresses, so ONE
+  # pair per peer IP ("anything -> peer" and "peer -> anything") covers every local IP and keeps us under fw monitor's limit of 5 -F filters.
+  FM_FILTERS=(); FM_USE_E=0; local L P
+  if [ "${#SEL_PEERS[@]}" = 0 ]; then for L in "${LOCAL_IPS[@]}"; do FM_FILTERS+=("$L,0,0,0,0" "0,0,$L,0,0"); done
+  else for P in "${SEL_PEERS[@]}"; do FM_FILTERS+=("0,0,$P,0,0" "$P,0,0,0,0"); done; fi
+  # one failing user flow inside the tunnel (optional) - only if there is still room for it
+  if [ -n "$FLOW_SRC" ]; then
+    if [ $(( ${#FM_FILTERS[@]} + 2 )) -le 5 ]; then FM_FILTERS+=("$FLOW_SRC,0,$FLOW_DST,$FLOW_DP,$FLOW_PR" "$FLOW_DST,$FLOW_DP,$FLOW_SRC,0,$FLOW_PR")
+    else warn "Too many addresses for fw monitor's 5-filter limit with the user flow added: fw monitor will use one expression (-e), which does NOT see SecureXL-accelerated traffic."; FM_USE_E=1; fi
+  fi
+
+  # tcpdump: the interfaces that carry the selected local IPs; underlay only (IKE / NAT-T / ESP / ICMP) + ARP (next-hop probing)
+  TCPIFS="$(printf '%s\n' "${LOCAL_DEVS[@]}" | sort -u | tr '\n' ',' | sed 's/,$//')"
+  local hosts="" P2
+  for P2 in "${SEL_PEERS[@]}"; do hosts="${hosts:+$hosts or }host $P2"; done
+  # NOTE: non-first IP fragments carry no UDP ports, and "ICMP fragmentation needed" comes from an ISP router (not the peer),
+  # so both must be captured explicitly: fragments are matched by the IP flags/offset field, ICMP is matched without a host filter.
+  local FRAGM='(ip[6:2] & 0x3fff != 0)'
+  if [ -n "$hosts" ]; then TCPFILTER="(($hosts) and (esp or udp port 500 or udp port 4500 or $FRAGM)) or icmp or arp"
+  else TCPFILTER="esp or udp port 500 or udp port 4500 or $FRAGM or icmp or arp"; fi
+
+  {
+    echo "tool_version: $VERSION"; echo "platform: $PLATFORM"; echo "host: $HOST"; echo "version: $FWVER"
+    echo "issue: $DESC"
+    echo "peer_label: $PEER_LABEL"; echo "peer_ips: ${SEL_PEERS[*]:-ALL}"; echo "local_ips: ${LOCAL_IPS[*]}"
+    local nm; for nm in $NAT_MAP; do echo "nat_map: $nm"; done
+    echo "utc_offset: $(date +%z 2>/dev/null)"; echo "epoch_start: $(date +%s 2>/dev/null)"
+    local f; for f in "${FM_FILTERS[@]}"; do echo "fwmon_filter: $f"; done; [ -n "${FM_EXPR:-}" ] && echo "fwmon_expr: $FM_EXPR"
+    echo "tcpdump_ifs: $TCPIFS"; echo "tcpdump_filter: $TCPFILTER"
+    echo "rounds: zdrop=$ROUND_ZDROP zprob=$ROUND_ZPROB full=$ROUND_FULL"
+  } > "$WORKDIR/answers.txt"
+}
+
+#------------------------ snapshots ---------------------------------------------
+SKIPPED_FILE=""
+snap_one() {   # snap_one TAG "command"   - runs one baseline command if it exists on this platform
+  local d="$WORKDIR/cmd_outputs" tag="$1" c="$2" f base alt=""
+  f="$d/${tag}_$(echo "$c" | tr -c 'A-Za-z0-9\n' '_' | sed 's/__*/_/g;s/_$//').txt"
+  base="$(echo "$c" | sed -E 's/^TMO [0-9]+ //; s/^[[:space:]]+//')"; base="${base%% *}"
+  # busybox / Spark substitutes for GNU tools (same output file name, so the analyzer needs no change)
+  case "$c" in
+    "ip -s link")           alt="ifconfig -a" ;;
+    "ip route")             alt="route -n" ;;
+    "ip addr")              alt="ifconfig -a" ;;
+    "df -kh")               alt="df -h" ;;
+    "top -bn1 | head -25")  alt="top -n 1 | head -25" ;;
+  esac
+  if [ "$DRY" = 1 ]; then
+    if [ "$PLATFORM" = spark ] && echo "$base" | grep -qE '^(cpnano|cpsdwan|sdwan_conf|dynamic_objects|cpview|cphaprob)$'; then
+      echo "    [dry-run] $c  -> skipped on Spark if the tool is not installed (Gaia-only / unverified on Spark)"
+    elif [ "$PLATFORM" = spark ] && [ -n "$alt" ]; then echo "    [dry-run] $c > $f   (busybox fallback: $alt)"
+    else echo "    [dry-run] $c > $f"; fi
+    return
+  fi
+  if have "$base"; then
+    bash -c "$c" >"$f" 2>&1; local rc=$?
+    # keep the output (also error text) unless we have a substitute AND the primary command failed
+    if [ $rc = 0 ] || [ -z "$alt" ]; then return; fi
+  fi
+  if [ -n "$alt" ] && bash -c "$alt" >"$f" 2>&1; then echo "$c -> used '$alt' instead" >> "$WORKDIR/platform_skipped.txt"; return; fi
+  echo "SKIPPED: '$c' is not available on this platform ($PLATFORM) or failed - this is expected for tools that exist only on Gaia / only on Spark." > "$f"
+  echo "$c" >> "$WORKDIR/platform_skipped.txt"
+}
+snapshot() {   # snapshot pre|post
+  local tag="$1" d="$WORKDIR/cmd_outputs"; mkdir -p "$d"
+  say "  Collecting $tag-debug command outputs..."
+  local -a CMDS_ALL CMDS_PRE
+  CMDS_ALL=("vpn tu tlist" "vpn tu tlist -z" "vpn tu conn - - - - -" "netstat -s" "ip -s link")
+  # Commands that exist only on Gaia (cpnano, cpsdwan, sdwan_conf, dynamic_objects, cphaprob on non-HA, cpview) or may not exist on
+  # Spark are simply skipped there. Nothing is run that is not present.
+  CMDS_PRE=("fw ver -k" "cpwd_admin list" "cpnano -s" "cpsdwan stat" "fwaccel stat" "cpstat -f policy fw"
+            "fw tab -t vpn_routing -u" "fw tab -t vpn_enc_domain_valid -f -u" "TMO 30 vpn overlap_encdom" "dynamic_objects -l"
+            "fw tab -t sdwan_internet_ranges1 -u" "fw tab -t sdwan_internet_ranges2 -u"
+            "cphaprob stat" "sdwan_conf show" "fw ctl pstat" "fwaccel stats -s" "fwaccel stats -d" "TMO 25 cpview -mf SDWAN"
+            "fw ctl get int fw_allow_simultaneous_ping" "clish -c 'show route'" "ip route" "ip addr"
+            "clish -c 'show vpn tunnels'" "clish -c 'show bgp peers'" "clish -c 'show ospf neighbors'" "ip rule"
+            "df -kh" "uptime" "top -bn1 | head -25")
+  [ "$PLATFORM" = spark ] && CMDS_PRE+=("clish -c 'show diag'" "clish -c 'show version all'")
+  local c
+  for c in "${CMDS_ALL[@]}"; do snap_one "$tag" "$c"; done
+  if [ "$tag" = pre ]; then for c in "${CMDS_PRE[@]}"; do snap_one "$tag" "$c"; done; fi
+}
+
+#------------------------ path MTU probe -----------------------------------
+# For every selected local IP x peer IP (max 4 pairs): largest DF-ping that gets through. Inconclusive if ICMP is filtered.
+pmtu_one() {   # pmtu_one LOCAL PEER OUTFILE   (runs quietly, may run in parallel)
+  # Binary search for the exact largest DF payload that gets a reply (range 500..1472).
+  local L="$1" P="$2" out="$3" lo=500 hi=1472 mid best=0
+  if ping -M do -c 1 -W 1 -s "$hi" -I "$L" "$P" >/dev/null 2>&1; then best=$hi
+  elif ! ping -M do -c 1 -W 1 -s "$lo" -I "$L" "$P" >/dev/null 2>&1; then best=0
+  else
+    while [ $((hi-lo)) -gt 1 ]; do
+      mid=$(((lo+hi)/2))
+      if ping -M do -c 1 -W 1 -s "$mid" -I "$L" "$P" >/dev/null 2>&1; then lo=$mid; else hi=$mid; fi
+    done
+    best=$lo
+  fi
+  echo "local=$L peer=$P largest_ok_payload=$best (path MTU = $((best>0?best+28:0)) when >0; 0 = no reply at all, ICMP may be filtered)" > "$out"
+}
+pmtu_probe() {
+  local d="$WORKDIR/cmd_outputs"; mkdir -p "$d"
+  # The DF-bit ping ('-M do', '-I <src>') is iputils. busybox ping (Spark) does not have it: skip the test and say so - NO pre_pmtu_* file is
+  # written then, so the analyzer reports "not tested" and does not treat it as a measured result.
+  if [ "$DRY" = 0 ] && ping -M do -c 1 -W 1 -s 56 127.0.0.1 2>&1 | grep -qiE 'invalid option|unrecognized option|illegal option|^usage'; then
+    echo "path-MTU probe skipped: this ping has no '-M do' (DF bit) option (busybox ping on Spark). Use 'ping -s <size> -f' manually if needed." >> "$WORKDIR/platform_skipped.txt"; return 0
+  fi
+  local n=0 L P
+  for L in "${LOCAL_IPS[@]}"; do for P in "${SEL_PEERS[@]}"; do
+    n=$((n+1)); [ "$n" -gt 4 ] && break 2
+    if [ "$DRY" = 1 ]; then echo "    [dry-run] ping -M do -s <size> -I $L $P  -> $d/pre_pmtu_${L}_${P}.txt"; continue; fi
+    pmtu_one "$L" "$P" "$d/pre_pmtu_${L}_${P}.txt" &
+  done; done
+  wait
+}
+# Started in the background right after the questions, so it overlaps with the baseline snapshots.
+# It MUST be finished before any capture starts: its ping packets would otherwise show up in the debug / captures.
+pmtu_start_bg() { PMTU_PID=""; if [ "$DRY" = 1 ]; then pmtu_probe; return; fi; ( pmtu_probe ) >/dev/null 2>&1 & PMTU_PID=$!; }
+pmtu_wait() { [ -n "${PMTU_PID:-}" ] || return 0
+  if kill -0 "$PMTU_PID" 2>/dev/null; then say "  Finishing the path-MTU test (a few seconds) ..."; fi
+  wait "$PMTU_PID" 2>/dev/null; PMTU_PID=""; }
+
+#------------------------ debug building blocks ---------------------------------
+IKE_TRACE_MB="${IKE_TRACE_MB:-200}"   # rotation size for the IKE negotiation traces (vpn debug ikeon -s <MB>)
+# ---- Spark: full VPN debug of sk62482 (R81.10.x and above). Stops and restarts SFWD, so it is opt-in and always undone by reset_all_debug ----
+SFWD_ACTIVE=0; CUR_RD="$WORKDIR"
+spark_sfwd_on() {
+  [ "$SPARK_FULL_VPN" = 1 ] || return 0
+  SFWD_ACTIVE=1
+  run sfwd_stop
+  start_bg sfwd "$CUR_RD/sfwd_vpn_dbg.elg" "fw -d sfwd 2>&1"
+  [ "$DRY" = 1 ] || sleep 5
+  run fw debug sfwd on TDERROR_ALL_VPN=5
+  run fw debug sfwd on TDERROR_ALL_SFWD=5
+}
+spark_sfwd_off() {
+  [ "$SFWD_ACTIVE" = 1 ] || return 0
+  run fw debug sfwd off
+  run vpn debug ikeoff
+  stop_bg sfwd
+  [ "$DRY" = 1 ] || { ps -ef 2>/dev/null | grep '[f]w -d sfwd' | awk '{print $2}' | xargs kill 2>/dev/null; }
+  run sfwd_restart
+  SFWD_ACTIVE=0
+}
+vpn_userspace_debug_on() {
+  if [ "$PLATFORM" = spark ]; then
+    # sk62482: "vpn debug trunc ALL=5" (plus the SFWD debug above when selected). R81.10.00-08 write legacy_ike.elg / legacy_ikev2.xmll.
+    spark_sfwd_on; run vpn debug trunc ALL=5; return 0
+  fi
+  # VERIFY against sk180488 step 4 "R82 / R81.20 and higher" (collapsed in the PDF).
+  # Values below come from the SD-WAN Admin Guide, "Troubleshooting SD-WAN with Kernel Debug", step 10.
+  if [ "$VNUM" -ge 8120 ]; then
+    run vpn debug trunc ALL=5
+  else                                     # R81.10
+    run vpn debug trunc ALL=5
+    run ike debug trunc
+    run ike debug on TDERROR_ALL_ALL=5
+  fi
+}
+# IKE negotiation trace + timestamps + marker. "vpn debug trunc ALL=5" starts the vpnd / iked main debug (.elg); the per-packet IKE
+# decode that IKEView reads (iked<N>.ikev1trace / .ikev2trace, ike.elg, ikev2.xmll) is switched on by "ikeon" (CheckMates + R82 CLI guide).
+# timeon writes a timestamp into the logs every 10 s so quiet periods can be dated; say writes a marker line at the start of the window.
+vpn_ike_trace_on() {
+  run vpn debug ikeon -s "$IKE_TRACE_MB"
+  run vpn debug timeon 10
+  run vpn debug say "SDWAN_COLLECTOR: IKE/VPN debug started"
+}
+vpn_userspace_debug_off() { run vpn debug say "SDWAN_COLLECTOR: IKE/VPN debug stopping"; run vpn debug ikeoff; run vpn debug timeoff; run vpn debug off; spark_sfwd_off; }   # off stops BOTH vpnd and iked debugs (SK step 11)
+
+kernel_reset() {
+  run fw ctl debug 0
+  run fw ctl set int simple_debug_filter_off 1
+  run fwaccel dbg resetall
+}
+
+kernel_flags_full() {
+  # Peer filters (SK step 7A) - only two such parameters exist; -a includes accelerated traffic
+  [ -n "$PEER1" ] && run fw ctl set str simple_debug_filter_vpn_1 "$PEER1" -a
+  [ -n "$PEER2" ] && run fw ctl set str simple_debug_filter_vpn_2 "$PEER2" -a
+  run fw ctl debug -buf "$KDEBUG_BUF"
+  # Firewall module
+  local fwflags="drop conn route vm xlate xltrc"
+  runsh "fw ctl debug -m fw + $fwflags"
+  # SD-WAN modules
+  run fw ctl debug -m SDWAN all
+  run fw ctl debug -m SDWANRB all
+  run fw ctl debug -m NRB all
+  run fw ctl debug -m VPN all
+  [ "$EXTRA_APPI" = 1 ] && run fw ctl debug -m APPI all
+  [ "$EXTRA_UP" = 1 ]   && run fw ctl debug -m UP all
+  # SecureXL
+  run fwaccel dbg -m default all
+  run fwaccel dbg -m sdwan all
+  run fwaccel dbg -m vpn all
+  run fwaccel dbg -m api all
+  run fwaccel dbg -m pkt all
+  # Record what is enabled (SK step 7F)
+  if [ "$DRY" = 0 ]; then
+    { echo "### fw ctl debug -m VPN"; fw ctl debug -m VPN 2>&1
+      echo "### fw ctl debug -m fw";  fw ctl debug -m fw  2>&1
+      echo "### fw ctl debug -m SDWAN"; fw ctl debug -m SDWAN 2>&1
+      echo "### fwaccel dbg list"; fwaccel dbg list 2>&1; } > "$1/enabled_debug_flags.txt"
+  fi
+}
+
+#------------------------ one capture round --------------------------------------
+wait_for_user() {
+  PHASE="wait"; STOP_REQ=0
+  local t0=$SECONDS rc mb
+  say; say ">>> REPRODUCE THE ISSUE NOW. Press ENTER (or Ctrl+C) when done."
+  say "    Auto-stop after ${SECS}s or ${MAX_MB} MB.  Note the time + connection details."
+  [ "$DRY" = 1 ] && { PHASE="run"; return; }
+  while [ "$STOP_REQ" = 0 ]; do
+    read -r -t 5 _; rc=$?
+    [ $rc -eq 0 ] && break
+    [ $rc -le 128 ] && break                  # EOF / non-interactive
+    [ $((SECONDS - t0)) -ge "$SECS" ] && { warn "Time limit reached."; break; }
+    mb=$(du -sm "$WORKDIR" 2>/dev/null | awk '{print $1}')
+    [ "${mb:-0}" -ge "$MAX_MB" ] && { warn "Size limit reached (${mb} MB)."; break; }
+    printf '\r    running %ss, %s MB captured ' "$((SECONDS - t0))" "${mb:-?}"
+  done
+  echo; PHASE="run"
+}
+
+ROUND_NO=0; ROUND_TOTAL=0
+capture_round() {   # capture_round NAME KIND(zdrop|zprob|full)   -> folder "<n>_<name>" (numbered in the order they really run)
+  ROUND_NO=$((ROUND_NO+1)); local name="${ROUND_NO}_$1" kind="$2" rd="$WORKDIR/${ROUND_NO}_$1" ifn
+  local what; case "$kind" in zdrop) what="fw ctl zdebug -m fw + drop (light)";; zprob) what="SD-WAN rule matching (light)";; *) what="full kernel + VPN debug (heavy)";; esac
+  mkdir -p "$rd"; CUR_RD="$rd"
+  say; say "================ ROUND $ROUND_NO of $ROUND_TOTAL: $what ================"
+  log "ROUND $name begin"; echo "round_start: $name $(date '+%F %T')" >> "$WORKDIR/answers.txt"
+
+  # SK step 4: VPN user space debug
+  [ "$kind" = full ] && [ "$SCEN" != 2 ] && { vpn_userspace_debug_on; vpn_ike_trace_on; }
+  [ "$kind" = full ] && [ "$SDWAN_DBG" = 1 ] && runsh "fw debug sdwan_steering on TDERROR_SDWAN_SDWAN=5"
+  # SK step 5: reset kernel debug
+  kernel_reset
+
+  # SK step 6: fw monitor FIRST (minimises CPU), filtered
+  local fm="fw monitor"; [ "$FM_PALL" = 1 ] && fm="$fm -p all"
+  local fmargs="" f
+  if [ "${#FM_FILTERS[@]}" -le 5 ] && [ "${FM_USE_E:-0}" = 0 ]; then
+    for f in "${FM_FILTERS[@]}"; do fmargs="$fmargs -F '$f'"; done
+  else
+    # fw monitor accepts at most 5 -F filters. With several peer/local IPs we need more, so use ONE INSPECT expression (-e) instead.
+    # # VERIFY syntax on your version: fw monitor -e "accept <expr>;"
+    local ex="" ip   # (fw monitor -e does not see SecureXL-accelerated traffic - this is only the fallback)
+    for ip in "${SEL_PEERS[@]}"; do ex="${ex:+$ex or }src=$ip or dst=$ip"; done
+    [ -z "$ex" ] && for ip in "${LOCAL_IPS[@]}"; do ex="${ex:+$ex or }src=$ip or dst=$ip"; done
+    if [ -n "$FLOW_SRC" ]; then
+      local fw1="src=$FLOW_SRC and dst=$FLOW_DST" fw2="src=$FLOW_DST and dst=$FLOW_SRC"
+      [ "$FLOW_DP" != 0 ] && { fw1="$fw1 and dport=$FLOW_DP"; fw2="$fw2 and sport=$FLOW_DP"; }
+      [ "$FLOW_PR" != 0 ] && { fw1="$fw1 and ip_p=$FLOW_PR"; fw2="$fw2 and ip_p=$FLOW_PR"; }
+      ex="$ex or ($fw1) or ($fw2)"
+    fi
+    fmargs=" -e 'accept $ex;'"
+    FM_EXPR="accept $ex;"
+  fi
+  start_bg fwmon "$rd/fw_monitor.log" "$fm$fmargs -o '$rd/fw_mon_traffic.cap'"
+
+  # SK step 7: debug
+  case "$kind" in
+    zdrop) start_bg dbg "$rd/zdebug_drop.txt" "fw ctl zdebug -m fw + drop" ;;
+    zprob) start_bg dbg "$rd/zdebug_sdwanrb_PROB.txt" "fw ctl zdebug -m SDWANRB all | lbgrep PROB" ;;
+    full)  kernel_flags_full "$rd"
+           start_bg dbg "$rd/kernel_debug.txt" "fw ctl kdebug -T -f" ;;
+  esac
+  [ "$kind" = full ] && [ "$REFETCH" = 1 ] && run cpsdwan fetch_local
+
+  # SK step 8: tcpdump, one per WAN interface
+  IFS=',' read -ra IFS_ARR <<< "$TCPIFS"
+  for ifn in "${IFS_ARR[@]}"; do
+    ifn="${ifn// /}"; [ -z "$ifn" ] && continue
+    start_bg "tcpdump_$ifn" "$rd/tcpdump_${ifn}.log" \
+      "tcpdump -p -e -n -i '$ifn' -w '$rd/tcpdump_${ifn}.cap' ${TCPFILTER:+\"\$1\"}" "$TCPFILTER"
+  done
+
+  # SK step 9
+  echo "reproduce_start: $name $(date '+%F %T')" >> "$WORKDIR/answers.txt"
+  wait_for_user
+  echo "reproduce_stop: $name $(date '+%F %T')" >> "$WORKDIR/answers.txt"
+
+  # SK steps 10-13, in order
+  stop_bg dbg
+  kernel_reset
+  [ "$kind" = full ] && [ "$SCEN" != 2 ] && vpn_userspace_debug_off
+  [ "$kind" = full ] && [ "$SDWAN_DBG" = 1 ] && runsh "fw debug sdwan_steering on TDERROR_SDWAN_SDWAN=1"
+  stop_bg fwmon
+  for ifn in "${IFS_ARR[@]}"; do stop_bg "tcpdump_${ifn// /}"; done
+  say "  Round $name stopped; debug flags reset."
+  log "ROUND $name end"; ROUNDS_DONE+=("$name")
+  if [ "$STOP_REQ" = 1 ]; then
+    STOP_REQ=0
+    confirm "You pressed Ctrl+C. Continue with the remaining rounds (if any)?" n || ABORT_REST=1
+  fi
+}
+
+#------------------------ collection --------------------------------------------
+collect_files() {
+  local ld="$WORKDIR/logs" p f; mkdir -p "$ld"
+  say "Collecting log files..."
+  for p in "${COLLECT_FILES[@]}"; do
+    if [ "$DRY" = 1 ]; then echo "    [dry-run] cp -a $p -> logs/"; continue; fi
+    # shellcheck disable=SC2086
+    for f in $p; do [ -e "$f" ] && cp -aL "$f" "$ld/" 2>>"$WORKDIR/run.log"; done
+  done
+}
+
+build_archive() {
+  [ -d "$WORKDIR" ] || return
+  [ "${ARCHIVED:-0}" = 1 ] && return; ARCHIVED=1
+  {
+    echo "Collected by sdwan_vpn_debug.sh v$VERSION on $HOST at $(date '+%F %T %Z')"
+    echo "Version: ${FWVER:-?}   Platform: $PLATFORM"
+    echo "Rounds completed: ${ROUNDS_DONE[*]:-none}"
+    echo "Contents:"; echo "  run.log, answers.txt (filters + timestamps)"
+    echo "  cmd_outputs/ (pre_*/post_* CLI snapshots)"
+    echo "  <n>_<round>/ (zdebug / kernel_debug / fw_mon_traffic.cap / tcpdump_<if>.cap)"
+    echo "  logs/ (vpnd, iked, sdwan_steering, cpsdwan, nano agent logs, SDWAN policy dir)"
+    echo "Tip: also attach a CPinfo (sk92739) if Support asks for it."
+  } > "$WORKDIR/README.txt"
+  echo "Open this .tgz in sdwan_vpn_debug_analyzer.html (drag and drop) for a guided view." >> "$WORKDIR/README.txt"
+  if [ "$DRY" = 1 ]; then echo "    [dry-run] tar czf $TGZ"; return; fi
+  local nfiles mb; nfiles=$(find "$WORKDIR" -type f 2>/dev/null | wc -l); mb=$(du -sm "$WORKDIR" 2>/dev/null | cut -f1)
+  say "Compressing ${nfiles} files (${mb:-?} MB) ..."
+  if ! tar czf "$TGZ" -C "$OUT_BASE" "$WORKNAME" 2>>"$WORKDIR/run.log"; then warn "Compression failed - the uncompressed data is kept in $WORKDIR"; rm -f "$TGZ"; return; fi
+  if ! gzip -t "$TGZ" 2>/dev/null || ! tar tzf "$TGZ" >/dev/null 2>&1; then warn "The archive failed its integrity check - the uncompressed data is kept in $WORKDIR"; return; fi
+  say "Archive OK: $(du -m "$TGZ" | cut -f1) MB.  SHA-256: $(sha256sum "$TGZ" 2>/dev/null | cut -d' ' -f1)"
+  if [ "$KEEP" = 1 ]; then say "Uncompressed files kept (--keep): $WORKDIR"; return; fi
+  # remove the loose files, but only the folder this run created
+  case "$WORKDIR" in "$OUT_BASE"/VPN_Debug_*) rm -rf -- "$WORKDIR" ;; *) warn "Not removing unexpected folder: $WORKDIR"; return ;; esac
+  if [ -e "$WORKDIR" ]; then warn "Could not remove $WORKDIR - delete it manually."; else say "Uncompressed working files removed."; fi
+}
+
+
+#------------------------ Smart-1 Cloud MaaS tunnel check (background, no user input) -------------------
+# Healthy tunnel  -> READ-ONLY: "maas status", interface, route, clock/NTP, process list, tail of the wstunnel log. Nothing is connected to, nothing is restarted.
+# Failed tunnel   -> adds DNS / TCP-443 / TLS-certificate tests to the MaaS FQDNs and a 30 s capture (tcpdump + "fw ctl zdebug -m fw + drop" filtered to those IPs).
+# NEVER done here: "maas off/on", token regeneration, SIC reset, policy install, or any option that disables TLS verification (curl -k).
+redact() { sed -E 's/("[^"]*(token|secret|passw|key|auth|cred)[^"]*"[[:space:]]*:[[:space:]]*)"[^"]*"/\1"<redacted>"/Ig; s/((token|secret|passw[a-z]*|auth[-_ ]?token|key)[[:space:]]*[=:][[:space:]]*)[^[:space:],;}"]+/\1<redacted>/Ig'; }
+maas_check() {
+  local d="$WORKDIR/maas_tunnel" st="" r=""; mkdir -p "$d"
+  if ! command -v maas >/dev/null 2>&1 && [ ! -f "${FWDIR:-/opt/CPsuite}/conf/cloudinfra.conf" ]; then echo "result: not_applicable (no maas command and no cloudinfra.conf - gateway is not managed by Smart-1 Cloud)" > "$d/result.txt"; return; fi
+  if command -v maas >/dev/null 2>&1; then TMO 20 maas status > "$d/maas_status.txt" 2>&1; else echo "maas: command not found" > "$d/maas_status.txt"; fi
+  st=$(cat "$d/maas_status.txt")
+  if echo "$st" | grep -qiE "MaaS Status:[[:space:]]*(Disabled|Off)"; then echo "result: disabled (MaaS is switched off on this gateway)" > "$d/result.txt"; return; fi
+  # passive evidence (read-only)
+  { ifconfig maas_tunnel 2>&1 || ip addr show maas_tunnel 2>&1; } > "$d/maas_tunnel_interface.txt"
+  local gwip; gwip=$(echo "$st" | sed -nE 's/.*Gateway IP for MaaS Communication:[[:space:]]*([0-9.]+).*/\1/Ip' | head -1)
+  [ -n "$gwip" ] && { ip route get "$gwip" > "$d/route_to_maas_gwip.txt" 2>&1; }
+  { date; echo; clish -c "show ntp current" 2>&1; clish -c "show clock" 2>&1; } > "$d/time_ntp.txt" 2>&1
+  cpwd_admin list 2>&1 | grep -iE "APP|wstunnel|maas|cloud|cpd" > "$d/processes.txt"
+  [ -f "${FWDIR:-}/conf/cloudinfra.conf" ] && redact < "$FWDIR/conf/cloudinfra.conf" > "$d/cloudinfra.conf.redacted"
+  local lf; for lf in $(ls -t "${FWDIR:-/nonexistent}"/log/wstunnel-* 2>/dev/null | head -2); do { echo "### $lf (last 400 lines)"; tail -n 400 "$lf" | redact; } >> "$d/wstunnel_log_tail.txt"; done
+  # decide
+  local up=0 ifok=0
+  echo "$st" | grep -qiE "Tunnel State:[[:space:]]*Up" && up=1
+  grep -q "inet " "$d/maas_tunnel_interface.txt" 2>/dev/null && ifok=1
+  if [ "$up" = 1 ] && [ "$ifok" = 1 ]; then echo "result: healthy (tunnel Up, maas_tunnel interface present) - passive checks only, nothing was connected to" > "$d/result.txt"; return; fi
+  echo "result: FAILED (tunnel_up=$up interface_present=$ifok)" > "$d/result.txt"
+  # ---- failed: active tests + short capture ----
+  local fq ips="" h ip; clish -c "show proxy" > "$d/proxy.txt" 2>&1; env | grep -iE "^(https?|no)_proxy=" | redact >> "$d/proxy.txt"
+  fq=$( { echo "$st" | grep -oiE '[A-Za-z0-9._-]+\.(maas\.)?checkpoint\.com'; [ -f "$d/cloudinfra.conf.redacted" ] && grep -oiE '[A-Za-z0-9._-]+\.checkpoint\.com' "$d/cloudinfra.conf.redacted"; echo updates.checkpoint.com; } | sort -u | head -8)
+  echo "$fq" > "$d/fqdns_tested.txt"
+  for h in $fq; do
+    { echo "### $h"; getent hosts "$h" 2>&1 || nslookup "$h" 2>&1 | tail -4; } >> "$d/dns.txt"
+    for ip in $(getent ahostsv4 "$h" 2>/dev/null | awk '{print $1}' | sort -u | head -4); do ips="$ips $ip"; done
+  done
+  ips=$(echo $ips | tr ' ' '\n' | sort -u | tr '\n' ' ')
+  echo "$ips" > "$d/resolved_ips.txt"
+  local filt="" fz=""; for ip in $ips; do filt="${filt:+$filt or }host $ip"; fz="${fz:+$fz|}${ip//./\\.}"; done
+  local pids=""
+  if [ -n "$filt" ]; then
+    TMO 32 tcpdump -nn -p -i any -c 20000 -w "$d/tcpdump_maas.cap" "$filt" >/dev/null 2>&1 & pids="$!"
+    [ -n "$fz" ] && { ( TMO 32 fw ctl zdebug -m fw + drop 2>&1 | lbgrep -E "$fz" > "$d/zdebug_drop_maas.txt" ) & pids="$pids $!"; }
+    sleep 2
+  fi
+  for h in $fq; do   # small, standard HTTPS connections from the gateway itself (certificate verification stays ON)
+    { echo "### $h"; TMO 8 bash -c "exec 3<>/dev/tcp/$h/443" 2>&1 && echo "tcp/443: connected" || echo "tcp/443: FAILED"; } >> "$d/tcp443.txt"
+    { echo "### $h"; TMO 12 curl_cli -sS -I --max-time 10 "https://$h" 2>&1 | head -12; } >> "$d/https_verify.txt"
+    { echo "### $h"; echo | TMO 10 openssl s_client -connect "$h:443" -servername "$h" 2>&1 | grep -E "subject=|issuer=|Verify return code|notBefore|notAfter|Protocol|Cipher" ; } >> "$d/tls_cert.txt"
+  done
+  { echo "### second look"; TMO 20 maas status 2>&1; ifconfig maas_tunnel 2>&1; } > "$d/maas_status_after.txt"
+  wait $pids 2>/dev/null; fw ctl debug 0 >/dev/null 2>&1
+  echo "diagnostics: captured" >> "$d/result.txt"
+}
+maas_start_bg() { MAAS_PID=""; [ "$PLATFORM" = spark ] && { mkdir -p "$WORKDIR/maas_tunnel"; echo "result: not_applicable (Smart-1 Cloud MaaS tunnel check is not run on Spark)" > "$WORKDIR/maas_tunnel/result.txt"; return; }; [ "${DRY:-0}" = 1 ] && { echo "    [dry-run] maas_check (maas status, interface, route, NTP; active tests + 30s capture only if the tunnel is down)"; return; }
+  ( maas_check ) >/dev/null 2>&1 & MAAS_PID=$!; }
+maas_wait() { [ -n "${MAAS_PID:-}" ] || return 0; wait "$MAAS_PID" 2>/dev/null; MAAS_PID=""
+  local r; r=$(cat "$WORKDIR/maas_tunnel/result.txt" 2>/dev/null)
+  case "$r" in *FAILED*) warn "Smart-1 Cloud MaaS tunnel is NOT healthy - diagnostics were captured automatically (maas_tunnel/ in the bundle).";; esac; }
+
+#------------------------ main ---------------------------------------------------
+preflight
+gather_input
+say; say "Collecting baseline command outputs (before debug)..."
+pmtu_start_bg
+maas_start_bg
+snapshot pre
+pmtu_wait
+maas_wait
+
+say; say "Summary:"; sed 's/^/   /' "$WORKDIR/answers.txt" 2>/dev/null
+confirm "Start capture now? (CPU load will rise; use a maintenance window / console)" y || exit 0
+
+PHASE="run"
+ROUND_TOTAL=$((ROUND_ZDROP+ROUND_ZPROB+ROUND_FULL))
+[ "$ROUND_ZDROP" = 1 ] && capture_round "zdebug_drop" zdrop
+[ "$ROUND_ZPROB" = 1 ] && [ "$ABORT_REST" = 0 ] && capture_round "zdebug_sdwanrb" zprob
+[ "$ROUND_FULL"  = 1 ] && [ "$ABORT_REST" = 0 ] && capture_round "full_kernel_and_vpn_debug" full
+
+snapshot post
+collect_files
+FINISHED=1
+reset_all_debug
+build_archive
+say; say "DONE. Send this file to Check Point Support (from EACH cluster member):"
+say "   $TGZ"
